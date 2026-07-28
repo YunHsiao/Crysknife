@@ -326,6 +326,92 @@ public class PatcherTests : IDisposable
         Assert.Contains("NEW_INJECT", result);
     }
 
+    [Fact]
+    public void Merge_Aggressive_PreservesUnchangedPatchesWhenStart1OrderIsStale()
+    {
+        var patcher = MakePatcher(mode: IncrementalMode.Aggressive);
+
+        // Two distant injections so sequential apply is sensitive to hunk order.
+        var lines = Enumerable.Range(0, 80).Select(i => $"void Func{i}() {{ Call({i}); }}").ToList();
+        var before = string.Join("\n", lines) + "\n";
+
+        var afterLines = new List<string>(lines);
+        var earlyIdx = afterLines.FindIndex(line => line.Contains("Func10()", StringComparison.Ordinal));
+        afterLines.Insert(earlyIdx + 1, "    EarlyInject(); // TestPlugin");
+        var lateIdx = afterLines.FindIndex(line => line.Contains("Func60()", StringComparison.Ordinal));
+        afterLines.Insert(lateIdx + 1, "    LateInject(); // TestPlugin");
+        var after = string.Join("\n", afterLines) + "\n";
+
+        var history = patcher.Generate(before, after);
+        Assert.True(history.IsValid());
+        patcher.Save(history);
+
+        var patchPath = patcher.CurrentPatch + patcher.DefaultExtension;
+        var historyText = File.ReadAllText(patchPath);
+        File.WriteAllText(patchPath, InvertPatchHunkOrder(historyText));
+        var staleHeaders = GetPatchHeaders(File.ReadAllText(patchPath));
+
+        // Regenerate against identical after content — Aggressive must keep history coords.
+        var merged = patcher.Generate(before, after);
+        patcher.Save(merged);
+        var regeneratedText = File.ReadAllText(patchPath);
+        var regeneratedHeaders = GetPatchHeaders(regeneratedText);
+
+        Assert.Equal(staleHeaders, regeneratedHeaders);
+        Assert.Contains("EarlyInject", regeneratedText, StringComparison.Ordinal);
+        Assert.Contains("LateInject", regeneratedText, StringComparison.Ordinal);
+    }
+
+    private static List<string> GetPatchHeaders(string PatchText)
+    {
+        return PatchText.Split('\n')
+            .Where(line => line.StartsWith("@@ ", StringComparison.Ordinal))
+            .ToList();
+    }
+
+    /// <summary>
+    /// Swap the first two hunks and exchange their start coordinates so the patch list
+    /// order no longer matches real file order (stale Start1 after long-lived merges).
+    /// </summary>
+    private static string InvertPatchHunkOrder(string PatchText)
+    {
+        var normalized = PatchText.Replace("\r\n", "\n");
+        var hunks = new List<string>();
+        var current = new System.Text.StringBuilder();
+        foreach (var line in normalized.Split('\n'))
+        {
+            if (line.StartsWith("@@ ", StringComparison.Ordinal) && current.Length > 0)
+            {
+                hunks.Add(current.ToString().TrimEnd('\n'));
+                current.Clear();
+            }
+            if (current.Length > 0) current.Append('\n');
+            current.Append(line);
+        }
+        if (current.Length > 0) hunks.Add(current.ToString().TrimEnd('\n'));
+
+        Assert.True(hunks.Count >= 2, "Expected at least two patch hunks");
+
+        var header = new System.Text.RegularExpressions.Regex(
+            @"^@@ -(\d+),(\d+) \+(\d+),(\d+) @@",
+            System.Text.RegularExpressions.RegexOptions.Multiline);
+
+        var match0 = header.Match(hunks[0]);
+        var match1 = header.Match(hunks[1]);
+        Assert.True(match0.Success && match1.Success);
+
+        string SwapHeader(string Hunk, System.Text.RegularExpressions.Match From, System.Text.RegularExpressions.Match To)
+        {
+            var Replacement = $"@@ -{To.Groups[1].Value},{From.Groups[2].Value} +{To.Groups[3].Value},{From.Groups[4].Value} @@";
+            return header.Replace(Hunk, Replacement, 1);
+        }
+
+        var swapped0 = SwapHeader(hunks[0], match0, match1);
+        var swapped1 = SwapHeader(hunks[1], match1, match0);
+        var rest = string.Concat(hunks.Skip(2).Select(hunk => "\n" + hunk));
+        return swapped1 + "\n" + swapped0 + rest;
+    }
+
     // ──────────── PatchContextLength ────────────
 
     [Fact]

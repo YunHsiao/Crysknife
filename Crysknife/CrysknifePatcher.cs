@@ -384,17 +384,42 @@ internal class Patcher(bool @protected, IncrementalMode mode)
                     if (HistoryPatch.Skip == BooleanOverride.True)
                     {
                         Preserved.Add(HistoryIndex);
+                        // Still drop regenerated copies with the same insertion text
+                        foreach (var NewIndex in GetRelevantPatchesByContent(HistoryPatch))
+                        {
+                            DiscardedNew.Add(NewIndex);
+                        }
                         continue;
                     }
                     // Discard for this engine version if needed
                     if (Incremental == IncrementalMode.Enabled) continue;
                 }
 
-                // Always discard if invalid
-                if (Result.Locations.Where((_, Index) => Result.Indices[Index] == HistoryIndex)
-                    .Any(Loc => Loc < 0)) continue;
+                var ApplyLocations = Enumerable.Range(0, Result.Indices.Count)
+                    .Where(Index => Result.Indices[Index] == HistoryIndex)
+                    .Select(Index => Result.Locations[Index])
+                    .ToList();
+                var ApplyFailed = ApplyLocations.Count == 0 || ApplyLocations.Any(Loc => Loc < 0);
 
-                var RelevantIndices = GetRelevantPatches(HistoryIndex);
+                // Prefer location overlap; fall back to insertion text when sequential apply is
+                // disrupted by stale Start1 ordering (common after long-lived Aggressive merges).
+                List<int> RelevantIndices;
+                if (ApplyFailed)
+                {
+                    RelevantIndices = GetRelevantPatchesByContent(HistoryPatch);
+                }
+                else
+                {
+                    RelevantIndices = GetRelevantPatches(HistoryIndex);
+                    if (RelevantIndices.Count == 0 ||
+                        !InsertionEquals(HistoryPatch, PackedNew.Patches, RelevantIndices))
+                    {
+                        RelevantIndices = GetRelevantPatchesByContent(HistoryPatch);
+                    }
+                }
+
+                if (RelevantIndices.Count == 0) continue;
+
                 HistoryRecord.Add(HistoryIndex, RelevantIndices);
                 foreach (var Index in RelevantIndices)
                 {
@@ -425,6 +450,10 @@ internal class Patcher(bool @protected, IncrementalMode mode)
             List<int> GetRelevantPatches(int HistoryIndex)
             {
                 var RelevantPatches = new List<int>();
+                var ApplyIndices = Enumerable.Range(0, Result.Indices.Count)
+                    .Where(Index => Result.Indices[Index] == HistoryIndex)
+                    .ToList();
+                if (ApplyIndices.Count == 0) return RelevantPatches;
 
                 foreach (var NewIndex in Enumerable.Range(0, New.Patches.Count))
                 {
@@ -432,9 +461,7 @@ internal class Patcher(bool @protected, IncrementalMode mode)
                     var ValidStart = NewPatch.Start2 + NewPatch.Diffs.First().Text.Length - DiffMatchPatch.MatchMaxBits;
                     var ValidEnd = NewPatch.Start2 + NewPatch.Length2 - NewPatch.Diffs.Last().Text.Length + DiffMatchPatch.MatchMaxBits;
 
-                    if (Enumerable.Range(0, Result.Indices.Count)
-                        .Where(Index => Result.Indices[Index] == HistoryIndex)
-                        .All(ResultIndex =>
+                    if (ApplyIndices.All(ResultIndex =>
                         {
                             var Location = Result.Locations[ResultIndex];
                             return Location >= ValidStart && Location < ValidEnd;
@@ -447,12 +474,26 @@ internal class Patcher(bool @protected, IncrementalMode mode)
                 return RelevantPatches;
             }
 
+            List<int> GetRelevantPatchesByContent(Patch HistoryPatch)
+            {
+                var RelevantPatches = new List<int>();
+                foreach (var NewIndex in Enumerable.Range(0, PackedNew.Patches.Count))
+                {
+                    if (InsertionEquals(HistoryPatch, PackedNew.Patches, new[] { NewIndex }))
+                    {
+                        RelevantPatches.Add(NewIndex);
+                    }
+                }
+                return RelevantPatches;
+            }
+
             bool InsertionEquals(Patch Patch, IReadOnlyList<Patch> AllPatches, IReadOnlyList<int> RelevantIndices)
             {
+                var Inserts = Patch.Diffs.Where(Diff => Diff.Operation == Operation.Insert).ToList();
+                if (Inserts.Count == 0 || RelevantIndices.Count == 0) return false;
+
                 var Record = new HashSet<int>();
-                return Patch.Diffs
-                    .Where(Diff => Diff.Operation == Operation.Insert)
-                    .All(Target => RelevantIndices.Any(PatchIndex =>
+                return Inserts.All(Target => RelevantIndices.Any(PatchIndex =>
                     {
                         var Diffs = AllPatches[PatchIndex].Diffs;
                         return Enumerable.Range(0, Diffs.Count)
