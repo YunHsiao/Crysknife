@@ -75,7 +75,7 @@ Supported Rules
    Skip action if specified predicates are satisfied
 
 ``RemapIf=<PREDICATE>...``
-  Remap action to a different destination directory if specified predicates are satisfied
+  Remap action to a different destination if specified predicates are satisfied
 
 ``RemapTarget=<PATH>``
    The remap destination, which would be replacing the section name part of the input file path

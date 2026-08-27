@@ -261,34 +261,42 @@ internal class ConfigSection
         RemapTarget = Utils.MapVariables(Variables, RemapTarget, Utils.MapFlag.AllowLocal);
     }
 
-    public RemapResult Remap(string Target, out string Result)
+    public RemapResult Remap(string Target, out string Result, string SuffixForRemapping = "")
     {
-        Result = Target;
+        string TargetWithSuffix = Target + SuffixForRemapping;
+        Result = TargetWithSuffix;
         var ControllingDomain = Array.Find(TargetNames, TargetName => Target.StartsWith(TargetName, StringComparison.OrdinalIgnoreCase));
         if (ControllingDomain == null) return RemapResult.DoNotAffect;
 
-        var ShouldSkip = Rules[0].Eval(Target);
+        var ShouldSkip = Rules[0].Eval(TargetWithSuffix);
         if (ShouldSkip)
         {
-            Logger.Verbose($"Config: Skipped '{Target}' due to [{GetSectionName()}] skipping conditions");
+            Logger.Verbose($"Config: Skipped '{TargetWithSuffix}' due to [{GetSectionName()}] skipping conditions");
             return RemapResult.Skipped;
         }
 
-        var ShouldFlatten = Rules[1].Eval(Target);
+        var ShouldFlatten = Rules[1].Eval(TargetWithSuffix);
         if (ShouldFlatten)
         {
-            Logger.Verbose($"Config: Flattened '{Target}' due to [{GetSectionName()}] flatten conditions");
+            Logger.Verbose($"Config: Flattened '{TargetWithSuffix}' due to [{GetSectionName()}] flatten conditions");
         }
 
-        var ShouldRemap = Rules[2].Eval(Target);
+        var ShouldRemap = Rules[2].Eval(TargetWithSuffix);
         if (ShouldRemap)
         {
-            Logger.Verbose($"Config: Remapped '{Target}' due to [{GetSectionName()}] remap conditions");
+            Logger.Verbose($"Config: Remapped '{TargetWithSuffix}' due to [{GetSectionName()}] remap conditions");
         }
 
         if (ShouldRemap)
         {
-            Result = Path.Combine(RemapTarget, ShouldFlatten ? Path.GetFileName(Target) : Target);
+            if (Target.Equals(ControllingDomain, StringComparison.OrdinalIgnoreCase))
+            {
+                Result = RemapTarget + SuffixForRemapping;
+            }
+            else
+            {
+                Result = Path.Combine(RemapTarget, ShouldFlatten ? Path.GetFileName(TargetWithSuffix) : TargetWithSuffix);
+            }
             // Convert back into relative path to engine source directory to be consistent
             if (Path.IsPathFullyQualified(Result)) Result = Path.GetRelativePath(Utils.GetSourceDirectory(), Result);
             return RemapResult.Remapped;
@@ -296,7 +304,7 @@ internal class ConfigSection
 
         if (ShouldFlatten)
         {
-            Result = Path.Combine(ControllingDomain, Path.GetFileName(Target));
+            Result = Path.Combine(ControllingDomain, Path.GetFileName(TargetWithSuffix));
             return RemapResult.Remapped;
         }
         return RemapResult.AsIs;
@@ -738,7 +746,7 @@ internal class ConfigSystem
         var NearestSectionIndex = ConfigSectionHierarchy.GetNearestSection(Hierarchy, Target);
         if (NearestSectionIndex == null) return true; // As-is if no rule is found
 
-        switch (Sections[NearestSectionIndex.Value].Remap(Target + SuffixForRemapping, out var Temp))
+        switch (Sections[NearestSectionIndex.Value].Remap(Target, out var Temp, SuffixForRemapping))
         {
             case RemapResult.AsIs:
                 return true;
