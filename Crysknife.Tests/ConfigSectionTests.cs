@@ -54,4 +54,22 @@ public class ConfigSectionTests
         Assert.Equal(RemapResult.Remapped, result);
         Assert.Equal(fileTarget + ".protected.patch", remapped);
     }
+
+    [Fact]
+    public void FileRemap_CanResolveOriginalPatchPathFromMappedTarget()
+    {
+        string originalTarget = Path.Combine("Runtime", "GfxDevice", "GpuProgram.cpp");
+        string fileTarget = Path.Combine("Runtime", "GfxDevice", "GpuProgramParameters.cpp");
+        Dictionary<string, string> settings = new()
+        {
+            ["RemapTarget"] = fileTarget,
+            ["RemapIf"] = "Always",
+        };
+        ConfigSection section = new(settings, originalTarget);
+
+        bool remapped = section.TryReverseFileRemap(fileTarget, out string patchTarget, ".patch");
+
+        Assert.True(remapped);
+        Assert.Equal(originalTarget, patchTarget);
+    }
 }

@@ -232,25 +232,28 @@ public class Injector
         foreach (var PatchedPath in PatchedPaths)
         {
             var RelativePath = Path.GetRelativePath(Utils.GetSourceDirectory(), PatchedPath);
-            var PatchPath = Path.Combine(Utils.GetPatchDirectory(Config.PluginName), RelativePath);
 
             // Register any file starts with the plugin name
             if (Path.GetFileName(PatchedPath).StartsWith(Path.GetFileName(Config.PluginName)))
             {
-                if (File.Exists(PatchPath)) continue;
-                goto Register;
+                Config.TryReverseFileRemap(RelativePath, out string SourceRelativePath);
+                string SourcePath = Path.Combine(Utils.GetPatchDirectory(Config.PluginName), SourceRelativePath);
+                if (File.Exists(SourcePath)) continue;
+                Register(SourcePath);
+                continue;
             }
 
             // Or new patched files
-            PatchPath += PatcherInstance.DefaultExtension;
-            if (!File.Exists(PatchPath) && Config.TagPacker.HasAnyMatch(Utils.UnifyLineEndings(File.ReadAllText(PatchedPath))))
-            {
-                goto Register;
-            }
+            string DirectPatchPath = Path.Combine(Utils.GetPatchDirectory(Config.PluginName), RelativePath + PatcherInstance.DefaultExtension);
+            if (File.Exists(DirectPatchPath) || !Config.TagPacker.HasAnyMatch(Utils.UnifyLineEndings(File.ReadAllText(PatchedPath)))) continue;
 
-            continue;
+            Config.TryReverseFileRemap(RelativePath, out string PatchRelativePath, PatcherInstance.DefaultExtension);
+            string PatchPath = Path.Combine(Utils.GetPatchDirectory(Config.PluginName), PatchRelativePath + PatcherInstance.DefaultExtension);
+            if (!File.Exists(PatchPath)) Register(PatchPath);
+        }
 
-            Register:
+        static void Register(string PatchPath)
+        {
             Directory.GetParent(PatchPath)?.Create();
             File.Create(PatchPath).Close();
             Logger.Action($"New source patch registered: {PatchPath}");
@@ -283,7 +286,8 @@ public class Injector
         foreach (var PatchedPath in PatchedPaths)
         {
             var RelativePath = Path.GetRelativePath(Utils.GetSourceDirectory(), PatchedPath);
-            var PatchPath = Path.Combine(Config.PatchDirectory, RelativePath + PatcherInstance.DefaultExtension);
+            Config.TryReverseFileRemap(RelativePath, out string PatchRelativePath, PatcherInstance.DefaultExtension);
+            string PatchPath = Path.Combine(Config.PatchDirectory, PatchRelativePath + PatcherInstance.DefaultExtension);
             if (!File.Exists(PatchPath)) continue;
 
             ProcessPatch(JobType.Clear, PatchPath, PatchedPath, Config);

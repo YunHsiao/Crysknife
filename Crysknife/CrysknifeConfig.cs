@@ -310,6 +310,31 @@ internal class ConfigSection
         return RemapResult.AsIs;
     }
 
+    public bool TryReverseFileRemap(string Target, out string Result, string SuffixForRemapping = "")
+    {
+        string ComparableRemapTarget = Path.IsPathFullyQualified(RemapTarget) ?
+            Path.GetRelativePath(Utils.GetSourceDirectory(), RemapTarget) : RemapTarget;
+        if (!ComparableRemapTarget.Equals(Target, StringComparison.OrdinalIgnoreCase))
+        {
+            Result = Target;
+            return false;
+        }
+
+        string TargetWithSuffix = Target + SuffixForRemapping;
+        foreach (string TargetName in TargetNames)
+        {
+            if (Remap(TargetName, out string RemappedTarget, SuffixForRemapping) == RemapResult.Remapped &&
+                RemappedTarget.Equals(TargetWithSuffix, StringComparison.OrdinalIgnoreCase))
+            {
+                Result = TargetName;
+                return true;
+            }
+        }
+
+        Result = Target;
+        return false;
+    }
+
     private string GetSectionName()
     {
         return string.Join('|', TargetNames.Select(Name => Name.Length > 0 ? Name : "Global"));
@@ -758,6 +783,17 @@ internal class ConfigSystem
             default:
                 throw new ArgumentOutOfRangeException();
         }
+    }
+
+    public bool TryReverseFileRemap(string Target, out string Result, string SuffixForRemapping = "")
+    {
+        foreach (ConfigSection Section in Sections)
+        {
+            if (Section.TryReverseFileRemap(Target, out Result, SuffixForRemapping)) return true;
+        }
+
+        Result = Target;
+        return false;
     }
 
     public override string ToString()
