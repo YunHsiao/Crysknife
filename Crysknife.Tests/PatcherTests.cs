@@ -86,7 +86,7 @@ public class PatcherTests : IDisposable
         var deserialized = patcher.Load();
 
         // Apply to original
-        patcher.Apply(deserialized, before, Path.Combine(_tempDir, "dump"), false, out var patched);
+        patcher.Apply(deserialized, before, out var patched);
         return patched;
     }
 
@@ -209,11 +209,229 @@ public class PatcherTests : IDisposable
         // Load and apply to a slightly modified version (extra line at top shifts everything)
         var deserialized = patcher.Load();
         var modified = "ZZZ\nAAA\nBBB\nCCC\nDDD\nEEE\n";
-        var success = patcher.Apply(deserialized, modified, Path.Combine(_tempDir, "dump"), false, out var patched);
+        PatchApplyStatus status = patcher.Apply(deserialized, modified, out string patched);
 
-        Assert.True(success);
+        Assert.Equal(PatchApplyStatus.Applied, status);
         Assert.Contains("INJECTED", patched);
         Assert.Contains("ZZZ", patched);
+    }
+
+    [Fact]
+    public void Apply_FailedHunkUsesSurvivingContextAndWritesLiteralSource()
+    {
+        Patcher patcher = MakePatcher();
+        patcher.MatchContentTolerance = 0;
+        const string before = "Prefix\nSuffix\n";
+        const string incoming = "Prefix\nPatch<T&>(); // TestPlugin\nSuffix\n";
+        IPatchBundle patches = patcher.Generate(before, incoming);
+        const string moved = "An unrelated header moved the original edit.\nPrefix\n";
+
+        PatchApplyStatus status = patcher.Apply(patches, moved + "Local suffix", out string patched);
+
+        Assert.Equal(PatchApplyStatus.Conflicted, status);
+        Assert.Equal(moved + "<<<<<<< HEAD\n=======\n" + incoming + ">>>>>>> Crysknife\nLocal suffix", patched);
+    }
+
+    [Theory]
+    [InlineData("", 24)]
+    [InlineData(" @Crysknife(MatchLength=10)", 10)]
+    public void Generate_SavesCompleteLinesAndAppliesWithTheMatchWindow(string decorator, int matchLength)
+    {
+        Patcher patcher = MakePatcher();
+        patcher.PatchContextLength = 5;
+        patcher.MatchContentTolerance = 0.01f;
+        const string header = "// outside leading context\n";
+        const string prefix = "Original leading line ends in an anchor.\n";
+        const string suffix = "Following anchor starts the original trailing line.\n";
+        const string footer = "// outside trailing context\n";
+        string edit = "Added(); // TestPlugin" + decorator + "\n";
+        patcher.Save(patcher.Generate(header + prefix + suffix + footer, header + prefix + edit + suffix + footer));
+        string path = patcher.CurrentPatch + patcher.DefaultExtension;
+        string saved = File.ReadAllText(path);
+        Assert.EndsWith(" @@", saved.Split('\n')[0]);
+        Assert.Contains(" " + DiffMatchPatch.EncodeUri(prefix) + "\n", saved);
+        Assert.Contains(" " + DiffMatchPatch.EncodeUri(suffix) + "\n", saved);
+        File.WriteAllText(path, saved.Replace("\n", "\r\n"));
+        patcher.PatchContextLength = 250;
+
+        string localPrefix = "Different leading line: " + prefix[^matchLength..];
+        string localSuffix = suffix[..matchLength] + "a different trailing line.\n";
+        PatchApplyStatus status = patcher.Apply(patcher.Load(), header + localPrefix + localSuffix + footer, out string applied);
+        Assert.Equal(PatchApplyStatus.Applied, status);
+        Assert.Equal(header + localPrefix + edit + localSuffix + footer, applied);
+
+        string changedAnchor = localPrefix[..^matchLength] + "!" + localPrefix[^(matchLength - 1)..];
+        status = patcher.Apply(patcher.Load(), header + changedAnchor + localSuffix + footer, out _);
+        Assert.Equal(PatchApplyStatus.Conflicted, status);
+
+        status = patcher.Apply(patcher.Load(), "Completely different source.\n", out string conflicted);
+        Assert.Equal(PatchApplyStatus.Conflicted, status);
+        Assert.Contains("=======\n" + prefix + edit + suffix + ">>>>>>> Crysknife\n", conflicted);
+        Assert.DoesNotContain(header, conflicted);
+        Assert.DoesNotContain(footer, conflicted);
+    }
+
+    [Fact]
+    public void Apply_ReplaysCleanHunkWhenLocalChangesAreOutsideItsMatchWindow()
+    {
+        Patcher patcher = MakePatcher();
+        patcher.MatchContentTolerance = 0.01f;
+        string prefix = "Original line " + new string('p', 40) + "\n";
+        string suffix = new string('s', 40) + " original tail\n";
+        const string edit = "Added();\n";
+        Patch cleanHunk = new()
+        {
+            Length1 = prefix.Length + suffix.Length,
+            Length2 = prefix.Length + edit.Length + suffix.Length,
+            Diffs = new List<Diff> { new(Operation.Equal, prefix), new(Operation.Insert, edit), new(Operation.Equal, suffix) }
+        };
+        string saved = "@@ -1,8 +1,13 @@\n Missing%0a\n+Lost%0a\n" + cleanHunk;
+        File.WriteAllText(patcher.CurrentPatch + patcher.DefaultExtension, saved);
+        string localPrefix = prefix.Replace("Original line", "Edited local line");
+
+        PatchApplyStatus status = patcher.Apply(patcher.Load(), prefix + suffix, out string patched, localPrefix + suffix);
+
+        Assert.Equal(PatchApplyStatus.Conflicted, status);
+        Assert.Contains("=======\nMissing\nLost\n>>>>>>> Crysknife\n", patched);
+        Assert.Contains(localPrefix + edit + suffix, patched);
+    }
+
+    [Fact]
+    public void Generate_ZeroContextSavesOnlyTheEdit()
+    {
+        Patcher patcher = MakePatcher();
+        patcher.PatchContextLength = 0;
+        const string edit = "Added(); // TestPlugin\n";
+        patcher.Save(patcher.Generate("Before\nAfter\n", "Before\n" + edit + "After\n"));
+
+        string saved = File.ReadAllText(patcher.CurrentPatch + patcher.DefaultExtension);
+        Assert.DoesNotContain("Before", saved);
+        Assert.DoesNotContain("After", saved);
+        Assert.False(patcher.Save(patcher.Load()));
+    }
+
+    [Fact]
+    public void Generate_CompletesContextToFileEdgesAcrossUtf16Pairs()
+    {
+        Patcher patcher = MakePatcher(@protected: true);
+        patcher.MatchContentTolerance = 0;
+        const string symbol = "\U0001F43E";
+        string prefix = "// head +% " + symbol + new string('p', 248) + "\n";
+        string suffix = new string('s', 249) + symbol + " tail";
+        const string edit = "Added(); // TestPlugin\n";
+        patcher.Save(patcher.Generate(prefix + suffix, prefix + edit + suffix));
+
+        IPatchBundle loaded = patcher.Load();
+        Assert.False(patcher.Save(loaded));
+        PatchApplyStatus status = patcher.Apply(loaded, "Changed", out string conflicted);
+        Assert.Equal(PatchApplyStatus.Conflicted, status);
+        Assert.Contains("=======\n" + prefix + edit + suffix + "\n>>>>>>> Crysknife\n", conflicted);
+    }
+
+    [Fact]
+    public void Generate_ContextEndingAtNewlinesKeepsAdjacentLinesOutsideTheHunk()
+    {
+        Patcher patcher = MakePatcher();
+        patcher.MatchContentTolerance = 0;
+        string line = new string('x', 249) + "\n";
+        const string edit = "Added(); // TestPlugin\n";
+        string before = "Header\n" + line + line + "Footer\n";
+        string after = "Header\n" + line + edit + line + "Footer\n";
+        patcher.Save(patcher.Generate(before, after));
+
+        PatchApplyStatus status = patcher.Apply(patcher.Load(), "Changed\n", out string conflicted);
+        Assert.Equal(PatchApplyStatus.Conflicted, status);
+        Assert.Contains("=======\n" + line + edit + line + ">>>>>>> Crysknife\n", conflicted);
+    }
+
+    [Fact]
+    public void Apply_ConflictIncludesSavedContextOutsideDecoratedMatch()
+    {
+        Patcher patcher = MakePatcher();
+        patcher.MatchContentTolerance = 0;
+        string prefix = "// " + new string('a', 90) + "\nOriginalAnchor();\n";
+        string suffix = "FollowingStatement();\n// " + new string('z', 90) + "\n";
+        const string edit = "Added(); // TestPlugin @Crysknife(MatchContext=Upper,MatchLength=8)\n";
+        patcher.Save(patcher.Generate(prefix + suffix, prefix + edit + suffix));
+
+        PatchApplyStatus status = patcher.Apply(patcher.Load(), "LocalEdit();\n" + suffix, out string patched);
+
+        Assert.Equal(PatchApplyStatus.Conflicted, status);
+        Assert.Contains("=======\n" + prefix + edit + suffix + ">>>>>>> Crysknife\n", patched);
+    }
+
+    [Fact]
+    public void Apply_FailedHunksAtSameLocationRetainOrderAndCleanHunksStillApply()
+    {
+        Patcher patcher = MakePatcher();
+        patcher.MatchContentTolerance = 0.01f;
+        const string patchText = "@@ -80,6 +80,10 @@\n First%0a\n+One%0a\n" +
+            "@@ -90,7 +90,11 @@\n Second%0a\n+Two%0a\n" +
+            "@@ -100,5 +100,11 @@\n Last%0a\n+Three%0a\n";
+        File.WriteAllText(patcher.CurrentPatch + patcher.DefaultExtension, patchText);
+
+        PatchApplyStatus status = patcher.Apply(patcher.Load(), "Last\n", out string patched);
+
+        Assert.Equal(PatchApplyStatus.Conflicted, status);
+        Assert.Equal("Last\nThree\n<<<<<<< HEAD\n=======\nFirst\nOne\n>>>>>>> Crysknife\n" +
+            "<<<<<<< HEAD\n=======\nSecond\nTwo\n>>>>>>> Crysknife\n", patched);
+    }
+
+    [Fact]
+    public void Apply_PartiallyMatchedSplitDeletionPreservesLocalText()
+    {
+        Patcher patcher = MakePatcher();
+        string deleted = new string('a', 64) + new string('b', 32);
+        const string incoming = "replacement\n";
+        Patch hunk = new()
+        {
+            Length1 = deleted.Length + 2,
+            Length2 = incoming.Length + 2,
+            Diffs = new List<Diff>
+            {
+                new(Operation.Equal, "p"), new(Operation.Delete, deleted), new(Operation.Insert, incoming), new(Operation.Equal, "s")
+            }
+        };
+        File.WriteAllText(patcher.CurrentPatch + patcher.DefaultExtension, hunk.ToString());
+        string target = "p" + new string('a', 64) + new string('c', 32) + "s";
+
+        PatchApplyStatus status = patcher.Apply(patcher.Load(), target, out string patched);
+
+        Assert.Equal(PatchApplyStatus.Conflicted, status);
+        Assert.Equal("<<<<<<< HEAD\n=======\np" + incoming + "s\n>>>>>>> Crysknife\n" + target, patched);
+    }
+
+    [Fact]
+    public void Apply_MixedResultPreservesLocalTaggedEdits()
+    {
+        Patcher patcher = MakePatcher();
+        patcher.MatchContentTolerance = 0.01f;
+        const string patches = "@@ -1,6 +1,10 @@\n First%0a\n+One%0a\n" +
+            "@@ -20,5 +20,11 @@\n Last%0a\n+Three%0a\n";
+        File.WriteAllText(patcher.CurrentPatch + patcher.DefaultExtension, patches);
+        const string clean = "Changed\nLast\n";
+        const string local = "Changed\nKeepMyEdit(); // TestPlugin\nLast\n";
+
+        PatchApplyStatus status = patcher.Apply(patcher.Load(), clean, out string patched, local);
+
+        Assert.Equal(PatchApplyStatus.Conflicted, status);
+        Assert.Equal("<<<<<<< HEAD\n=======\nFirst\nOne\n>>>>>>> Crysknife\n" +
+            local + "Three\n", patched);
+    }
+
+    [Fact]
+    public void Apply_AlreadyAppliedTaglessHunkKeepsSubsequentConflictOffset()
+    {
+        Patcher patcher = MakePatcher();
+        patcher.MatchContentTolerance = 0;
+        const string patches = "@@ -1,2 +1,10 @@\n A%0a\n+Present%0a\n" +
+            "@@ -11,4 +11,8 @@\n Old%0a\n+New%0a\n";
+        File.WriteAllText(patcher.CurrentPatch + patcher.DefaultExtension, patches);
+
+        PatchApplyStatus status = patcher.Apply(patcher.Load(), "A\nPresent\n123456\n", out string patched);
+
+        Assert.Equal(PatchApplyStatus.Conflicted, status);
+        Assert.Equal("A\nPresent\n<<<<<<< HEAD\n=======\nOld\nNew\n>>>>>>> Crysknife\n123456\n", patched);
     }
 
     // ──────────── Decorator: IsTruthy conditional skip ────────────
@@ -321,7 +539,7 @@ public class PatcherTests : IDisposable
 
         // Load and apply — should contain NEW_INJECT (Disabled mode replaces all)
         var deserialized = patcher.Load();
-        patcher.Apply(deserialized, original, Path.Combine(_tempDir, "dump"), false, out var result);
+        patcher.Apply(deserialized, original, out var result);
 
         Assert.Contains("NEW_INJECT", result);
     }

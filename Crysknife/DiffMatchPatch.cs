@@ -1996,7 +1996,7 @@ internal class DiffMatchPatch
 
         // Look for the first and last matches of pattern in text.  If two
         // different matches are found, increase the pattern length.
-        while (Text.IndexOf(Pattern, StringComparison.Ordinal) !=
+        while (PatchMargin > 0 && Text.IndexOf(Pattern, StringComparison.Ordinal) !=
                Text.LastIndexOf(Pattern, StringComparison.Ordinal) &&
                Pattern.Length < MatchMaxBits - PatchMargin - PatchMargin)
         {
@@ -2008,16 +2008,26 @@ internal class DiffMatchPatch
         // Add one chunk for good luck.
         Padding += PatchMargin;
 
-        // Add the prefix.
-        var Prefix = Text.JavaSubstring(Math.Max(0, Patch.Start2 - Padding), Patch.Start2);
+        // Store the complete boundary lines. patch_constrain trims a copy for matching.
+        int PrefixStart = Math.Max(0, Patch.Start2 - Padding);
+        if (PrefixStart > 0 && PrefixStart < Patch.Start2)
+        {
+            PrefixStart = Text.LastIndexOf('\n', PrefixStart - 1) + 1;
+        }
+        string Prefix = Text[PrefixStart..Patch.Start2];
         if (Prefix.Length != 0)
         {
             Patch.Diffs.Insert(0, new Diff(Operation.Equal, Prefix));
         }
 
-        // Add the suffix.
-        var Suffix = Text.JavaSubstring(Patch.Start2 + Patch.Length1,
-            Math.Min(Text.Length, Patch.Start2 + Patch.Length1 + Padding));
+        int SuffixStart = Patch.Start2 + Patch.Length1;
+        int SuffixEnd = Math.Min(Text.Length, SuffixStart + Padding);
+        if (SuffixEnd > SuffixStart && SuffixEnd < Text.Length && Text[SuffixEnd - 1] != '\n')
+        {
+            int Newline = Text.IndexOf('\n', SuffixEnd);
+            SuffixEnd = Newline < 0 ? Text.Length : Newline + 1;
+        }
+        string Suffix = Text[SuffixStart..SuffixEnd];
         if (Suffix.Length != 0)
         {
             Patch.Diffs.Add(new Diff(Operation.Equal, Suffix));
@@ -2193,11 +2203,11 @@ internal class DiffMatchPatch
     }
 
     // Crysknife customization
-    protected List<Patch> patch_constrain(IEnumerable<Patch> Patches)
+    public List<Patch> patch_constrain(List<Patch> Patches)
     {
-        var Result = new List<Patch>();
+        List<Patch> Result = patch_deepCopy(Patches);
 
-        foreach (var Patch in Patches)
+        foreach (var Patch in Result)
         {
             var MaxLengthPerContext = MatchMaxBits / (Patch.Context == MatchContext.All ? 2 : 1) - PatchMargin * 2;
 
@@ -2230,8 +2240,6 @@ internal class DiffMatchPatch
                     else Patch.Diffs.Last().Text = Patch.Diffs.Last().Text[..^Cutout];
                 }
             }
-
-            Result.Add(Patch);
         }
 
         return Result;
@@ -2251,12 +2259,12 @@ internal class DiffMatchPatch
      * @param patches Array of Patch objects
      * @param text Old text.
      * @param MatchSequentially Whether to sequentially match the context instead of using expected locations
+     * @param AtomicHunks Roll back all fragments of a source hunk if any fragment fails
      * @return The new text and other insights of the patching process
      */
-    public ApplyResult patch_apply(List<Patch> Patches, string Text, bool MatchSequentially = false)
+    public ApplyResult patch_apply(List<Patch> Patches, string Text, bool MatchSequentially = false, bool AtomicHunks = false)
     {
         // Deep copy the patches so that no changes are made to originals.
-        Patches = patch_deepCopy(Patches);
         Patches = patch_constrain(Patches);
         if (Patches.Count == 0) return new ApplyResult(Text);
 
@@ -2264,7 +2272,6 @@ internal class DiffMatchPatch
         Text = NullPadding + Text + NullPadding;
         Patches = patch_splitMax(Patches, out var Indices);
 
-        var X = 0;
         // delta keeps track of the offset between the expected and actual
         // location of the previous patch.  If there are patches expected at
         // positions 10 and 20, but the first patch was found at 12, delta is 2
@@ -2272,9 +2279,14 @@ internal class DiffMatchPatch
         var Delta = 0;
         var LastEndingLocation = 0;
         var Locations = new List<int>(Patches.Count);
+        int HunkStart = 0;
+        string BeforeHunk = Text;
+        int DeltaBeforeHunk = 0;
+        int EndBeforeHunk = 0;
 
-        foreach (var APatch in Patches)
+        for (int X = 0; X < Patches.Count; X++)
         {
+            Patch APatch = Patches[X];
             var ExpectedLoc = APatch.Start2 + Delta;
             if (MatchSequentially) ExpectedLoc = LastEndingLocation;
 
@@ -2368,7 +2380,30 @@ internal class DiffMatchPatch
                 }
             }
 
-            X++;
+            if (AtomicHunks && Locations[X] < 0)
+            {
+                // Roll back every fragment of this hunk before trying the next one.
+                Text = BeforeHunk;
+                Delta = DeltaBeforeHunk;
+                LastEndingLocation = EndBeforeHunk;
+                while (X + 1 < Patches.Count && Indices[X + 1] == Indices[HunkStart])
+                {
+                    Locations.Add(-1);
+                    X++;
+                }
+                for (int I = HunkStart; I <= X; I++)
+                {
+                    Locations[I] = -1;
+                    Delta -= Patches[I].Length2 - Patches[I].Length1;
+                }
+            }
+            if (AtomicHunks && X + 1 < Patches.Count && Indices[X + 1] != Indices[X])
+            {
+                HunkStart = X + 1;
+                BeforeHunk = Text;
+                DeltaBeforeHunk = Delta;
+                EndBeforeHunk = LastEndingLocation;
+            }
         }
 
         // Strip the padding off.
@@ -2603,7 +2638,7 @@ internal class DiffMatchPatch
             return Patches;
         }
 
-        var Text = TextLine.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        var Text = TextLine.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
         var TextPointer = 0;
         var PatchHeader = new Regex(@"^@@ -(\d+),?(\d*) \+(\d+),?(\d*) @@\s*$");
         while (TextPointer < Text.Length)

@@ -35,8 +35,8 @@ Explicit Syntax Requirements
 
 Efficient Conflict Resolution
  Patches are fuzzy-matched with customizable thresholds, which eliminates most of the trivial
- differences. When conflicts do arise, as the bottom line, a detailed report on the failing patch
- will be exported as an HTML file to guide manual resolution.
+ differences. When conflicts do arise, a git-style conflict block will be inserted near the expected
+ edit in the target file to guide manual resolution.
 
 Precise Context Management
  Matching context can be fully customized **per-patch** with the decorator system, which
@@ -48,8 +48,7 @@ Powerful Config System
  required feature switches, or transparently format the comment tag to conforming in-house coding standards.
 
 Seamless Multilateral Iteration
- Crysknife provides seamless support for multi-plugin architecture,
- across multiple engine repositories. Everything above just works under this kind of multilateral environment.
+ Everything above **just works** under multiple plugins across different engine repositories.
  Patches will be categorized & processed based on the comment tag from/to each plugin folder automatically.
  Plugin authors can start iterating comfortably anywhere, anytime.
 

@@ -39,7 +39,7 @@ public enum IncrementalMode
 public class Injector
 {
     // PatchPath is from SourcePatch folder
-    private void ProcessPatch(JobType Job, string PatchPath, string TargetPath, ConfigSystem Config)
+    private bool ProcessPatch(JobType Job, string PatchPath, string TargetPath, ConfigSystem Config)
     {
         PatcherInstance.Injection = Config.PatchRegex.Injection;
         PatcherInstance.CommentTag = Config.TagPacker.Format.Tag;
@@ -57,22 +57,26 @@ public class Injector
             // If so it is perfectly okay
             var Patches = PatcherInstance.Load();
             if (Patches.HasAnyActivePatch())
-            {
                 Logger.Warning($"Skipped patch: {TargetPath} does not exist!");
-                Patches.Dump(GetDumpPath());
-            }
-            return;
+            return true;
         }
 
         var CurrentContent = File.ReadAllText(TargetPath);
-        var TargetContent = Config.PatchRegex.ClearResiduals(Utils.UnifyLineEndings(CurrentContent));
+        string LocalContent = Utils.UnifyLineEndings(CurrentContent);
+        if (LocalContent.Contains(Patcher.ConflictEnd, StringComparison.Ordinal))
+        {
+            Logger.Error($"Resolve the existing Crysknife conflict in '{TargetPath}' before processing it again.");
+            return false;
+        }
+        string TargetContent = Config.PatchRegex.ClearResiduals(LocalContent);
         var ClearedTarget = Config.PatchRegex.Unpatch(TargetContent);
+        bool HasConflicts = false;
 
         if (Job.HasFlag(JobType.Generate) && Job.HasFlag(JobType.Clear)) Generate();
-        if (Job.HasFlag(JobType.Clear)) Clear();
+        if (Job.HasFlag(JobType.Clear) && !Clear()) return false;
         if (Job.HasFlag(JobType.Apply)) Apply();
-        if (Job.HasFlag(JobType.Generate) && !Job.HasFlag(JobType.Clear)) Generate();
-        return;
+        if (Job.HasFlag(JobType.Generate) && !Job.HasFlag(JobType.Clear) && !HasConflicts) Generate();
+        return !HasConflicts;
 
         void Generate()
         {
@@ -98,12 +102,13 @@ public class Injector
             Logger.Action($"Patch updated: {PatchPath}");
         }
 
-        void Clear()
+        bool Clear()
         {
-            if (ClearedTarget.Length == TargetContent.Length) return;
-            Utils.FileAccessGuard(() => File.WriteAllText(TargetPath, Utils.UnifyLineEndings(ClearedTarget, OutputCrlf)), TargetPath);
+            if (ClearedTarget.Length == TargetContent.Length) return true;
+            if (!Utils.FileAccessGuard(() => File.WriteAllText(TargetPath, Utils.UnifyLineEndings(ClearedTarget, OutputCrlf)), TargetPath)) return false;
             Logger.Warning($"Patch removed from: {TargetPath}");
-            TargetContent = ClearedTarget;
+            LocalContent = TargetContent = ClearedTarget;
+            return true;
         }
 
         void Apply()
@@ -111,9 +116,10 @@ public class Injector
             var Patches = PatcherInstance.Load();
             if (!Patches.IsValid()) return;
 
-            var Success = PatcherInstance.Apply(Patches, ClearedTarget, GetDumpPath(), Options.HasFlag(JobOptions.DryRun), out var Patched);
+            PatchApplyStatus Status = PatcherInstance.Apply(Patches, ClearedTarget, out string Patched, LocalContent);
+            HasConflicts = Status == PatchApplyStatus.Conflicted;
             var FinalContent = Utils.UnifyLineEndings(Patched, OutputCrlf);
-            if (!Success || (Patched.Equals(TargetContent, StringComparison.Ordinal) &&
+            if (Status == PatchApplyStatus.Skipped || (Patched.Equals(TargetContent, StringComparison.Ordinal) &&
                 (!Options.HasFlag(JobOptions.Force) || FinalContent.Equals(CurrentContent, StringComparison.Ordinal)))) return;
 
             if (TargetContent.Length != ClearedTarget.Length)
@@ -126,17 +132,17 @@ public class Injector
                 if (OverrideConfirm.HasFlag(Utils.ConfirmResult.No)) return;
             }
 
-            Utils.FileAccessGuard(() => File.WriteAllText(TargetPath, FinalContent), TargetPath);
-            Logger.Action($"Patched: {TargetPath}");
-            TargetContent = Patched;
-            ClearedTarget = Config.PatchRegex.Unpatch(TargetContent);
-        }
-
-        string GetDumpPath()
-        {
-            return Options.HasFlag(JobOptions.DryRun) ? TargetPath
-                : Path.Combine(Utils.GetPluginDirectory(Config.PluginName), "Intermediate", "Crysknife",
-                    Path.GetRelativePath(Utils.GetSourceDirectory(), TargetPath));
+            if (Utils.FileAccessGuard(() => File.WriteAllText(TargetPath, FinalContent), TargetPath))
+            {
+                if (HasConflicts)
+                {
+                    Logger.Error($"Patch conflict: resolve the marked changes in '{TargetPath}'.");
+                    return;
+                }
+                Logger.Action($"Patched: {TargetPath}");
+                TargetContent = Patched;
+                ClearedTarget = Config.PatchRegex.Unpatch(TargetContent);
+            }
         }
     }
 
@@ -290,9 +296,11 @@ public class Injector
             string PatchPath = Path.Combine(Config.PatchDirectory, PatchRelativePath + PatcherInstance.DefaultExtension);
             if (!File.Exists(PatchPath)) continue;
 
-            ProcessPatch(JobType.Clear, PatchPath, PatchedPath, Config);
-            File.Delete(PatchPath);
-            Logger.Warning($"Patch file deleted: {PatchPath}");
+            if (ProcessPatch(JobType.Clear, PatchPath, PatchedPath, Config))
+            {
+                File.Delete(PatchPath);
+                Logger.Warning($"Patch file deleted: {PatchPath}");
+            }
         }
     }
 

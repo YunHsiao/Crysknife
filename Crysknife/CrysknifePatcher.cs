@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Yun Hsiao Wu <yunhsiaow@gmail.com>
 // SPDX-License-Identifier: MIT
 
-using System.Collections;
 using System.Diagnostics;
+using System.Text;
 
 namespace Crysknife;
 
@@ -12,11 +12,19 @@ internal interface IPatchBundle
 {
     bool IsValid();
     bool HasAnyActivePatch();
-    void Dump(string DumpPath);
+}
+
+internal enum PatchApplyStatus
+{
+    Skipped,
+    Applied,
+    Conflicted
 }
 
 internal class Patcher(bool @protected, IncrementalMode mode)
 {
+    internal const string ConflictEnd = ">>>>>>> Crysknife";
+
     private class DmpContext
     {
         public class PatchBundle(List<Patch> patches) : IPatchBundle
@@ -31,26 +39,6 @@ internal class Patcher(bool @protected, IncrementalMode mode)
             public bool HasAnyActivePatch()
             {
                 return Patches.Any(P => P.Skip != BooleanOverride.True);
-            }
-
-            public void Dump(string DumpPath)
-            {
-                Dump(DumpPath, true);
-            }
-
-            public void Dump(string DumpPath, bool Log)
-            {
-                var OutputPath = $"{DumpPath}.html";
-                Utils.EnsureParentDirectoryExists(OutputPath);
-                var Diffs = Patches.Aggregate(new List<Diff>(), (Acc, Cur) =>
-                {
-                    if (Acc.Count > 0) Acc.Add(new Diff(Operation.Equal, new string('=', 120)));
-                    Acc.AddRange(Cur.Diffs);
-                    return Acc;
-                });
-                File.WriteAllText(OutputPath, DiffMatchPatch.diff_prettyHtml(Diffs));
-                if (!Log) return;
-                Logger.Warning($"Patch full dump: '{OutputPath}'");
             }
         }
 
@@ -152,8 +140,9 @@ internal class Patcher(bool @protected, IncrementalMode mode)
             }
         }
 
-        private void SkipIfAlreadyAppliedForTaglessPatches(PatchBundle Patches, string Content)
+        private HashSet<Patch> SkipIfAlreadyAppliedForTaglessPatches(PatchBundle Patches, string Content)
         {
+            HashSet<Patch> AlreadyApplied = new();
             foreach (var Patch in Patches.Patches)
             {
                 foreach (var Diff in Patch.Diffs)
@@ -161,9 +150,14 @@ internal class Patcher(bool @protected, IncrementalMode mode)
                     if (Diff.Operation != Operation.Insert || Packers.Any(packer => packer.HasAnyMatch(Diff.Text)))
                         continue;
                     if (Content.Contains(Diff.Text))
+                    {
                         Patch.Skip = BooleanOverride.True;
+                        AlreadyApplied.Add(Patch);
+                        break;
+                    }
                 }
             }
+            return AlreadyApplied;
         }
 
         private List<Diff> MakeDiffs(string Before, string After)
@@ -302,38 +296,156 @@ internal class Patcher(bool @protected, IncrementalMode mode)
             return HandleDecorators(Unpack(Patches));
         }
 
-        public bool Apply(PatchBundle Patches, string Content, string DumpPath, bool ForceDump, out string Patched)
+        public PatchApplyStatus Apply(PatchBundle Patches, string Content, out string Patched, string? LocalContent)
         {
-            SkipIfAlreadyAppliedForTaglessPatches(Patches, Content);
-            var Result = Context.patch_apply(Patches.Patches, Content, true);
-
-            var FailureCount = 0;
-            var Record = new BitArray(Patches.Patches.Count);
-            foreach (var Index in Enumerable.Range(0, Result.Locations.Count).Where(Index => Result.Locations[Index] < 0))
+            HashSet<Patch> AlreadyApplied = SkipIfAlreadyAppliedForTaglessPatches(Patches, Content);
+            DiffMatchPatch.ApplyResult Result = Context.patch_apply(Patches.Patches, Content, true, true);
+            Patched = Result.Text;
+            if (!Result.Locations.Contains(-1))
             {
-                FailureCount++;
-
-                var MappedIndex = Result.Indices[Index];
-                if (Record[MappedIndex]) continue;
-                Record[MappedIndex] = true;
-                var OutputPath = $"{DumpPath}.{MappedIndex}.html";
-
-                Utils.EnsureParentDirectoryExists(OutputPath);
-                var Diffs = new List<Diff>(Result.Patches[Index].Diffs)
-                {
-                    new (Operation.Equal, new string('=', 50) + " ↓↓↓ COMPLETE CONTEXT ↓↓↓ " + new string('=', 50))
-                };
-                Diffs.AddRange(Patches.Patches[MappedIndex].Diffs);
-
-                File.WriteAllText(OutputPath, DiffMatchPatch.diff_prettyHtml(Diffs));
-                Logger.Error($"Patch failed: Please merge the relevant changes manually from '{OutputPath}'");
+                return Result.Locations.Count == 0 ? PatchApplyStatus.Skipped : PatchApplyStatus.Applied;
             }
 
-            if (ForceDump || FailureCount > 0)
-                Patches.Dump(DumpPath, false);
+            // Resolve locations against the clean output so markers never become matching context.
+            bool HasLocalEdits = LocalContent != null && LocalContent != Content;
+            string OutputText = HasLocalEdits ? LocalContent! : Result.Text;
+            List<Diff>? LocalAlignment = null;
+            List<Patch>? MatchingHunks = null;
+            int LastLocalEditEnd = 0;
+            int LocalDelta = 0;
+            List<(Patch Hunk, int Offset)> Conflicts = new();
+            int Offset = 0;
+            int Fragment = 0;
+            for (int Index = 0; Index < Patches.Patches.Count; Index++)
+            {
+                Patch Hunk = Patches.Patches[Index];
+                int First = Fragment;
+                while (Fragment < Result.Indices.Count && Result.Indices[Fragment] == Index)
+                {
+                    Fragment++;
+                }
+                if (Fragment > First)
+                {
+                    int Last = Fragment - 1;
+                    if (Result.Locations[Last] >= 0)
+                    {
+                        if (!HasLocalEdits)
+                        {
+                            Offset = Result.Locations[Last] - Result.Patches[Last].Start2;
+                            continue;
+                        }
+                        // Replay against the same context window used to match the clean copy.
+                        MatchingHunks ??= Context.patch_constrain(Patches.Patches);
+                        Patch MatchHunk = MatchingHunks[Index];
+                        int MatchedOffset = Result.Locations[First] - Result.Patches[First].Start2;
+                        if (TryReplayLocalHunk(MatchHunk, MatchHunk.Start2 + MatchedOffset, out int Start))
+                        {
+                            Offset = Start - MatchHunk.Start2;
+                            continue;
+                        }
+                    }
+                    Conflicts.Add((Hunk, Offset));
+                }
+                if (!AlreadyApplied.Contains(Hunk))
+                {
+                    Offset -= Hunk.Length2 - Hunk.Length1;
+                }
+            }
 
-            Patched = Result.Text;
-            return FailureCount < Result.Locations.Count; // Success if any patch is applied
+            Patched = InsertConflictMarkers(OutputText, Conflicts);
+            return PatchApplyStatus.Conflicted;
+
+            bool TryReplayLocalHunk(Patch Hunk, int MatchedStart, out int Start)
+            {
+                string After = DiffMatchPatch.diff_text2(Hunk.Diffs);
+                Start = 0;
+                if (MatchedStart < 0 || MatchedStart > Result.Text.Length ||
+                    !Result.Text.AsSpan(MatchedStart).StartsWith(After, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+                LocalAlignment ??= Context.diff_main(Result.Text, LocalContent!);
+                int LocalStart = DiffMatchPatch.diff_xIndex(LocalAlignment, MatchedStart);
+                if (LocalStart < LastLocalEditEnd)
+                {
+                    return false;
+                }
+                Start = LocalStart + LocalDelta;
+                ReadOnlySpan<char> Tail = OutputText.AsSpan(Start);
+                if (After.Length > 0 && Tail.StartsWith(After, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+                string Before = DiffMatchPatch.diff_text1(Hunk.Diffs);
+                if (Before.Length == 0 || !Tail.StartsWith(Before, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+                OutputText = string.Concat(OutputText.AsSpan(0, Start), After, Tail[Before.Length..]);
+                LastLocalEditEnd = LocalStart + Before.Length;
+                LocalDelta += After.Length - Before.Length;
+                return true;
+            }
+        }
+
+        private static string InsertConflictMarkers(string Text, List<(Patch Hunk, int Offset)> Conflicts)
+        {
+            StringBuilder Output = new();
+            int Copied = 0;
+            foreach ((Patch Hunk, int Location) in Conflicts
+                .Select(C => (C.Hunk, Location: FindConflictLocation(Text, C.Hunk, C.Offset)))
+                .OrderBy(C => C.Location))
+            {
+                Output.Append(Text, Copied, Location - Copied);
+                if (Output.Length > 0 && Output[^1] != '\n')
+                {
+                    Output.Append('\n');
+                }
+                Output.Append("<<<<<<< HEAD\n=======\n").Append(DiffMatchPatch.diff_text2(Hunk.Diffs));
+                if (Output[^1] != '\n')
+                {
+                    Output.Append('\n');
+                }
+                Output.Append(ConflictEnd).Append('\n');
+                Copied = Location;
+            }
+            return Output.Append(Text, Copied, Text.Length - Copied).ToString();
+        }
+
+        private static int FindConflictLocation(string Text, Patch Hunk, int Offset)
+        {
+            string Prefix = Hunk.Diffs[0].Operation == Operation.Equal ? Hunk.Diffs[0].Text : string.Empty;
+            string Suffix = Hunk.Diffs[^1].Operation == Operation.Equal ? Hunk.Diffs[^1].Text : string.Empty;
+            int Expected = Math.Clamp(Hunk.Start2 + Prefix.Length + Offset, 0, Text.Length);
+            int Location = Expected;
+            int BestDistance = int.MaxValue;
+            FindAnchor(Prefix, Prefix.Length);
+            FindAnchor(Suffix, 0);
+            return Location == 0 || Location == Text.Length ? Location : Text.LastIndexOf('\n', Location - 1) + 1;
+
+            void FindAnchor(string Anchor, int Advance)
+            {
+                if (string.IsNullOrWhiteSpace(Anchor))
+                {
+                    return;
+                }
+                int Start = 0;
+                while ((Start = Text.IndexOf(Anchor, Start, StringComparison.Ordinal)) >= 0)
+                {
+                    int Candidate = Start + Advance;
+                    int Distance = Math.Abs(Candidate - Expected);
+                    if (Distance < BestDistance)
+                    {
+                        BestDistance = Distance;
+                        Location = Candidate;
+                    }
+                    if (Candidate >= Expected)
+                    {
+                        break;
+                    }
+                    Start++;
+                }
+            }
         }
 
         public PatchBundle Diff(string Before, string After)
@@ -541,9 +653,9 @@ internal class Patcher(bool @protected, IncrementalMode mode)
         ".patch",
     };
 
-    public bool Apply(IPatchBundle Patches, string Before, string DumpPath, bool ForceDump, out string Patched)
+    public PatchApplyStatus Apply(IPatchBundle Patches, string Before, out string Patched, string? LocalContent = null)
     {
-        return Context.Apply((DmpContext.PatchBundle)Patches, Before, DumpPath, ForceDump, out Patched);
+        return Context.Apply((DmpContext.PatchBundle)Patches, Before, out Patched, LocalContent);
     }
 
     public IPatchBundle Generate(string Before, string After)
